@@ -77,6 +77,35 @@ check_vps() {
     vps_ssh true || die "Cannot authenticate to VPS using existing SSH key."
 }
 
+trust_vps_host() {
+    if ssh-keygen -F "$VPS_HOST" -f "$KNOWN_HOSTS" >/dev/null 2>&1; then
+        return
+    fi
+
+    log "VPS host key not found in $KNOWN_HOSTS"
+
+    local scan answer
+    scan="$(mktemp)"
+
+    ssh-keyscan -T 15 -t ed25519 -p "$VPS_PORT" "$VPS_HOST" > "$scan" 2>/dev/null || true
+
+    if [[ ! -s "$scan" ]]; then
+        rm -f "$scan"
+        die "Cannot fetch VPS host key."
+    fi
+
+    ssh-keygen -lf "$scan"
+    read -r -p "Trust this host key? [y/N] " answer || answer=""
+
+    if [[ "$answer" != [yY] ]]; then
+        rm -f "$scan"
+        die "VPS host key not trusted."
+    fi
+
+    grep -v '^#' "$scan" >> "$KNOWN_HOSTS"
+    rm -f "$scan"
+}
+
 # ============================================================
 # INSTALL
 # ============================================================
@@ -85,9 +114,7 @@ install_mode() {
 
     log "Checking packages"
 
-    if ! command -v ssh >/dev/null ||
-       ! command -v ssh-keygen >/dev/null ||
-       ! command -v sshd >/dev/null; then
+    if ! dpkg -s openssh-client openssh-server >/dev/null 2>&1; then
 
         sudo apt-get update
 
@@ -100,6 +127,10 @@ install_mode() {
     sudo systemctl enable --now ssh
 
     install -d -m 700 "$SSH_DIR"
+
+    log "Checking VPS host key"
+
+    trust_vps_host
 
     log "Checking VPS authentication"
 
@@ -131,7 +162,7 @@ install_mode() {
 
     read -r KEY_TYPE KEY_BLOB _ < "$PUBKEY"
 
-    [[ "$KEY_TYPE" == "ssh-ed25519" ]] || die "Invalid key."
+    [[ "$KEY_TYPE" == "ssh-ed25519" && -n "$KEY_BLOB" ]] || die "Invalid key."
 
     # Install restricted key on VPS.
     log "Configuring VPS"
@@ -143,6 +174,8 @@ KEY_TYPE="$1"
 KEY_BLOB="$2"
 PORT="$3"
 
+[[ -n "$KEY_BLOB" ]] || { echo "Empty public key."; exit 1; }
+
 CONFIG="$(sshd -T -C user=root,host=localhost,addr=127.0.0.1)"
 
 ALLOW="$(awk '$1=="allowtcpforwarding"{print $2}' <<< "$CONFIG" | tail -n1)"
@@ -153,10 +186,24 @@ case "$ALLOW" in
     *) echo "AllowTcpForwarding must allow remote forwarding."; exit 1 ;;
 esac
 
-[[ "$GATEWAY" == "no" ]] || {
-    echo "GatewayPorts must be no."
+case "$GATEWAY" in
+    no|clientspecified) ;;
+    *) echo "GatewayPorts must be no or clientspecified."; exit 1 ;;
+esac
+
+# Keep dead tunnel sessions from holding the port after a network drop.
+DROPIN="/etc/ssh/sshd_config.d/reverse-ssh-pi.conf"
+
+install -d -m 755 /etc/ssh/sshd_config.d
+printf '%s\n' "ClientAliveInterval 30" "ClientAliveCountMax 3" > "$DROPIN"
+
+if ! sshd -t; then
+    rm -f "$DROPIN"
+    echo "sshd configuration is invalid."
     exit 1
-}
+fi
+
+systemctl reload ssh
 
 install -d -m 700 /root/.ssh
 
@@ -167,7 +214,14 @@ chmod 600 "$AUTH"
 # Replace only this project's key entry.
 TMP="$(mktemp)"
 
-grep -Fv -- "$KEY_BLOB" "$AUTH" > "$TMP" || true
+rc=0
+grep -Fv -- "$KEY_BLOB" "$AUTH" > "$TMP" || rc=$?
+
+if [[ $rc -gt 1 ]]; then
+    rm -f "$TMP"
+    echo "Cannot read $AUTH."
+    exit 1
+fi
 
 echo "restrict,port-forwarding,permitlisten=\"127.0.0.1:${PORT}\",command=\"/bin/false\" ${KEY_TYPE} ${KEY_BLOB} pi5home-reverse-ssh" >> "$TMP"
 
@@ -218,9 +272,11 @@ EOF
 
     sudo systemctl daemon-reload
 
-    sudo systemctl disable --now "$SERVICE.service" 2>/dev/null || true
+    sudo systemctl disable "$SERVICE.service" 2>/dev/null || true
 
     sudo systemctl enable --now "$TIMER"
+
+    sudo systemctl restart "$SERVICE.service"
 
     log "Installation complete"
     echo "Tunnel startup delay: ${BOOT_DELAY} seconds"
@@ -286,17 +342,34 @@ uninstall_mode() {
 
         read -r KEY_TYPE KEY_BLOB _ < "$PUBKEY"
 
+        [[ -n "$KEY_BLOB" ]] || die "Public key is empty."
+
         vps_ssh "bash -s -- '$KEY_BLOB'" <<'REMOTE'
 set -euo pipefail
 
 KEY_BLOB="$1"
 AUTH="/root/.ssh/authorized_keys"
+DROPIN="/etc/ssh/sshd_config.d/reverse-ssh-pi.conf"
 
 if [[ -f "$AUTH" ]]; then
     TMP="$(mktemp)"
-    grep -Fv -- "$KEY_BLOB" "$AUTH" > "$TMP" || true
+
+    rc=0
+    grep -Fv -- "$KEY_BLOB" "$AUTH" > "$TMP" || rc=$?
+
+    if [[ $rc -gt 1 ]]; then
+        rm -f "$TMP"
+        echo "Cannot read $AUTH."
+        exit 1
+    fi
+
     install -m 600 "$TMP" "$AUTH"
     rm -f "$TMP"
+fi
+
+if [[ -f "$DROPIN" ]]; then
+    rm -f "$DROPIN"
+    systemctl reload ssh
 fi
 
 echo "VPS key removed."
